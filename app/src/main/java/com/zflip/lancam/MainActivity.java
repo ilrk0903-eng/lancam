@@ -2,6 +2,7 @@ package com.zflip.lancam;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityOptions;
 import android.app.KeyguardManager;
 import android.app.Presentation;
 import android.app.admin.DevicePolicyManager;
@@ -517,6 +518,9 @@ public class MainActivity extends Activity {
                 }
                 @Override public void onToggleStream() { toggleStreaming(); }
                 @Override public void onToggleFlash() { toggleFlashlight(); }
+                @Override public void onToggleRecord() { coverToggleRecord(); }
+                @Override public void onTogglePause() { coverTogglePause(); }
+                @Override public void onToggleScreen() { coverToggleScreen(); }
             });
             cover.show();
             Log.i(TAG, "cover presentation shown on display " + found.getDisplayId());
@@ -537,17 +541,60 @@ public class MainActivity extends Activity {
         coverDisplay = null;
     }
 
-    /** 把推流/闪光灯/分辨率状态同步到外屏界面。 */
+    /** 把推流/闪光灯/录像/分辨率状态同步到外屏界面。 */
     private void syncCoverState() {
         if (cover == null) return;
+        int recState = (recorder != null && recorder.isActive())
+                ? (recorder.isPaused() ? 2 : 1) : 0;
         String info;
         if (streaming) {
-            info = MODE_LABEL[modeIndex] + " @ " + MODE_FPS[modeIndex] + "帧\n"
+            info = MODE_LABEL[modeIndex] + " @ " + MODE_FPS[modeIndex] + "帧"
+                    + (recState == 1 ? " · 录像中" : (recState == 2 ? " · 已暂停" : "")) + "\n"
                     + "rtsp://" + getLocalIp() + ":" + RTSP_PORT + "/cam";
         } else {
             info = "已停止 · " + MODE_LABEL[modeIndex] + "\n点▶开始推流";
         }
-        cover.updateState(streaming, torchOn, hasFlash, info);
+        cover.updateState(streaming, torchOn, hasFlash, recState, isScreenOn(), info);
+    }
+
+    /** 外屏录像按钮：未录像→开始，录像中→停止。 */
+    private void coverToggleRecord() {
+        int rec = (recorder != null && recorder.isActive())
+                ? (recorder.isPaused() ? 2 : 1) : 0;
+        if (rec == 0 && !streaming) {
+            uiHandler.post(this::syncCoverState);
+            return;
+        }
+        doRecord(rec == 0 ? "start" : "stop");
+        // 录像落盘需要一点时间，延迟刷新按钮与状态
+        uiHandler.postDelayed(this::syncCoverState, 250);
+    }
+
+    /** 外屏暂停按钮：录像中→暂停，已暂停→继续。 */
+    private void coverTogglePause() {
+        int rec = (recorder != null && recorder.isActive())
+                ? (recorder.isPaused() ? 2 : 1) : 0;
+        if (rec == 1) doRecord("pause");
+        else if (rec == 2) doRecord("resume");
+        uiHandler.postDelayed(this::syncCoverState, 150);
+    }
+
+    /** 外屏锁屏/点亮按钮：屏幕亮→锁屏，屏幕灭→点亮。 */
+    private void coverToggleScreen() {
+        if (isScreenOn()) screenAction("lock");
+        else screenAction("wake");
+        // 屏幕状态切换有延迟，稍后刷新按钮文字
+        uiHandler.postDelayed(this::syncCoverState, 600);
+    }
+
+    /** 当前屏幕是否点亮/交互。 */
+    private boolean isScreenOn() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isInteractive();
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     private void toggleInfoPanel() {
@@ -1332,24 +1379,32 @@ public class MainActivity extends Activity {
 
     private boolean doRecord(String action) {
         if (recorder == null) return false;
+        boolean ok;
         switch (action == null ? "" : action) {
             case "start":
                 if (!streaming) return false;
                 if (encoderFormat != null) recorder.onFormat(encoderFormat);
                 recorder.start();
-                return true;
+                ok = true;
+                break;
             case "pause":
                 recorder.pause();
-                return true;
+                ok = true;
+                break;
             case "resume":
                 recorder.resume();
-                return true;
+                ok = true;
+                break;
             case "stop":
                 recorder.stop();
-                return true;
+                ok = true;
+                break;
             default:
                 return false;
         }
+        // 网页端/外屏任一处操作录像，都同步刷新外屏按钮
+        uiHandler.postDelayed(this::syncCoverState, 200);
+        return ok;
     }
 
     private boolean screenAction(String action) {
@@ -1381,10 +1436,22 @@ public class MainActivity extends Activity {
                 Intent it = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
                 it.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent);
                 it.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                        "开启后可通过网页端远程锁定手机屏幕");
-                startActivity(it);
+                        "开启后可通过外屏和网页端远程锁定手机屏幕");
+                // 折叠状态下主屏熄灭：把授权页启动到当前可见的外屏，否则用户看不到
+                int targetDisplay = (coverDisplay != null && coverDisplay.isValid())
+                        ? coverDisplay.getDisplayId() : Display.DEFAULT_DISPLAY;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ActivityOptions opts = ActivityOptions.makeBasic();
+                    opts.setLaunchDisplayId(targetDisplay);
+                    startActivity(it, opts.toBundle());
+                } else {
+                    startActivity(it);
+                }
             } catch (Exception e) {
                 Log.e(TAG, "lockScreen", e);
+                try { startActivity(new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                        .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)); }
+                catch (Exception ignore) { }
             }
         }
     }
