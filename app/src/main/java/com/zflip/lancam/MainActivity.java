@@ -3,10 +3,13 @@ package com.zflip.lancam;
 import android.Manifest;
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.app.Presentation;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.display.DisplayManager;
 import android.graphics.ImageFormat;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
@@ -28,6 +31,7 @@ import android.os.PowerManager;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
@@ -80,6 +84,9 @@ public class MainActivity extends Activity {
     private Button floatBtn;
     private FloatWindow floatWindow;
     private LinearLayout infoPanel;
+    private CoverPresentation cover;             // Z Flip3 外屏界面
+    private DisplayManager displayManager;
+    private Display coverDisplay;
     private final Button[] modeBtns = new Button[MODE_LABEL.length];
 
     private CameraManager manager;
@@ -95,6 +102,30 @@ public class MainActivity extends Activity {
     private Thread drainThread;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+
+    /** 外屏插拔/状态监听：折叠机外屏点亮时挂上 Presentation，熄灭/移除时释放。 */
+    private final DisplayManager.DisplayListener displayListener =
+            new DisplayManager.DisplayListener() {
+                @Override public void onDisplayAdded(int displayId) { findAndShowCover(); }
+                @Override public void onDisplayRemoved(int displayId) {
+                    if (coverDisplay != null && coverDisplay.getDisplayId() == displayId) {
+                        dismissCover();
+                    }
+                }
+                @Override public void onDisplayChanged(int displayId) {
+                    if (coverDisplay == null || displayId != coverDisplay.getDisplayId()) return;
+                    Display d = displayManager.getDisplay(displayId);
+                    if (d != null && d.getState() == Display.STATE_OFF) {
+                        // 外屏熄灭：释放渲染目标，省电；Presentation 保留以便点亮后恢复
+                        if (gate != null) gate.setCoverSurface(null);
+                    } else if (d != null && d.getState() == Display.STATE_ON) {
+                        if (cover != null && cover.getSurface() != null && gate != null) {
+                            gate.setCoverSurface(cover.getSurface());
+                        }
+                        syncCoverState();
+                    }
+                }
+            };
 
     private volatile boolean surfaceReady = false;
     private volatile boolean permGranted = false;
@@ -121,6 +152,10 @@ public class MainActivity extends Activity {
                     Log.w(TAG, "watchdog: streaming not started, retry rtsp");
                     startStreaming();
                 }
+            }
+            // 外屏兜底：折叠合盖后 DisplayListener 可能不触发，主动探测一次
+            if (cover == null && displayManager != null) {
+                findAndShowCover();
             }
             uiHandler.postDelayed(this, 3000);
         }
@@ -182,6 +217,13 @@ public class MainActivity extends Activity {
         // 让应用常驻前台服务，锁屏/后台时也能把自己拉回前台（后台启动 Activity 豁免），否则相机会被禁用
         startCamService();
         uiHandler.postDelayed(watchdog, 3000);
+
+        // Z Flip3 外屏：找到带 FLAG_PRESENTATION 的副屏并展示专用界面
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, uiHandler);
+            findAndShowCover();
+        }
 
         requestNotificationPermission();
 
@@ -351,6 +393,7 @@ public class MainActivity extends Activity {
         toggleBtn.setBackground(rounded(streaming ? 0xFFE14B5E : 0xFF1FA98A, 0, dp(14)));
         toggleBtn.setTextColor(0xFFFFFFFF);
         toggleBtn.setElevation(dp(8));
+        syncCoverState();
     }
 
     /** 更新闪光灯图标：开（琥珀高亮）/ 关（灰）。 */
@@ -359,6 +402,7 @@ public class MainActivity extends Activity {
         flashBtn.setBackground(rounded(torchOn ? 0xFFFFB84D : 0xFF1B2533,
                 torchOn ? 0 : 0x2EFFFFFF, dp(14)));
         flashBtn.setTextColor(torchOn ? 0xFF2A1B02 : 0xFFE9EFF8);
+        syncCoverState();
     }
 
     private void toggleFlashlight() {
@@ -426,6 +470,86 @@ public class MainActivity extends Activity {
         floatBtn.setTextColor(0xFFFFFFFF);
     }
 
+    // ============ Z Flip3 外屏 ============
+
+    /** 找到封面屏（带 FLAG_PRESENTATION 且非默认屏），展示专用 Presentation。 */
+    private void findAndShowCover() {
+        if (displayManager == null || destroyed) return;
+        // 封面屏带 FLAG_OWN_CONTENT_ONLY，不在默认 getDisplays() 列表里；必须用 PRESENTATION 类别查询
+        Display[] presentations = displayManager.getDisplays(
+                DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        Display found = null;
+        if (presentations != null) {
+            for (Display d : presentations) {
+                if (d.getDisplayId() != Display.DEFAULT_DISPLAY) { found = d; break; }
+            }
+        }
+        if (found == null) {
+            // 兜底：遍历所有屏找非默认屏（部分机型封面屏不带 PRESENTATION 类别）
+            for (Display d : displayManager.getDisplays()) {
+                if (d.getDisplayId() != Display.DEFAULT_DISPLAY) { found = d; break; }
+            }
+        }
+        if (found == null) {
+            // 最后兜底：Z Flip 封面屏固定 id=1，直接按 id 取
+            try {
+                Display d1 = displayManager.getDisplay(1);
+                if (d1 != null && d1.isValid()) found = d1;
+            } catch (Exception ignored) { }
+        }
+        if (found == null) {
+            return; // 外屏未激活（展开状态），等折叠后 DisplayListener/看门狗再试
+        }
+        Log.i(TAG, "cover display FOUND id=" + found.getDisplayId()
+                + " flags=" + found.getFlags() + " state=" + found.getState());
+        // 已在同一块屏展示则跳过，避免重复创建
+        if (cover != null && coverDisplay != null
+                && coverDisplay.getDisplayId() == found.getDisplayId()) return;
+        dismissCover();
+        coverDisplay = found;
+        try {
+            cover = new CoverPresentation(this, found, new CoverPresentation.Callback() {
+                @Override public void onSurfaceReady(Surface surface) {
+                    if (gate != null) gate.setCoverSurface(surface);
+                }
+                @Override public void onSurfaceDestroyed() {
+                    if (gate != null) gate.setCoverSurface(null);
+                }
+                @Override public void onToggleStream() { toggleStreaming(); }
+                @Override public void onToggleFlash() { toggleFlashlight(); }
+            });
+            cover.show();
+            Log.i(TAG, "cover presentation shown on display " + found.getDisplayId());
+            uiHandler.postDelayed(this::syncCoverState, 200);
+        } catch (Exception e) {
+            Log.e(TAG, "show cover presentation", e);
+            cover = null;
+            coverDisplay = null;
+        }
+    }
+
+    private void dismissCover() {
+        if (cover != null) {
+            if (gate != null) gate.setCoverSurface(null);
+            try { cover.dismiss(); } catch (Exception ignored) { }
+            cover = null;
+        }
+        coverDisplay = null;
+    }
+
+    /** 把推流/闪光灯/分辨率状态同步到外屏界面。 */
+    private void syncCoverState() {
+        if (cover == null) return;
+        String info;
+        if (streaming) {
+            info = MODE_LABEL[modeIndex] + " @ " + MODE_FPS[modeIndex] + "帧\n"
+                    + "rtsp://" + getLocalIp() + ":" + RTSP_PORT + "/cam";
+        } else {
+            info = "已停止 · " + MODE_LABEL[modeIndex] + "\n点▶开始推流";
+        }
+        cover.updateState(streaming, torchOn, hasFlash, info);
+    }
+
     private void toggleInfoPanel() {
         if (infoPanel == null) return;
         boolean visible = infoPanel.getVisibility() == View.VISIBLE;
@@ -473,6 +597,7 @@ public class MainActivity extends Activity {
             modeBtns[i].setBackground(rounded(sel ? 0xFF1FA98A : 0xFF1B2533,
                     sel ? 0 : 0x2EFFFFFF, dp(10)));
         }
+        syncCoverState();
     }
 
     private void onModeSelected(int idx) {
@@ -786,6 +911,10 @@ public class MainActivity extends Activity {
             // 悬浮窗若已开启，把它的 Surface 挂到新 gate（切档位重建 gate 后保持画面）
             if (floatWindow != null && floatWindow.isShowing() && floatWindow.getSurface() != null) {
                 gate.setFloatSurface(floatWindow.getSurface());
+            }
+            // 外屏若已展示，把它的 Surface 挂到新 gate
+            if (cover != null && cover.getSurface() != null) {
+                gate.setCoverSurface(cover.getSurface());
             }
 
             List<Surface> targets = new ArrayList<>();
@@ -1381,6 +1510,10 @@ public class MainActivity extends Activity {
             floatWindow.hide();
             floatWindow = null;
         }
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); } catch (Exception ignored) { }
+        }
+        dismissCover();
         stopAll();
         if (web != null) web.stop();
         stopCamService();

@@ -43,9 +43,14 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
     private EGLDisplay display;
     private EGLContext context;
     private EGLConfig config;
+    private static final int TARGET_PREVIEW = 0;
+    private static final int TARGET_FLOAT = 1;
+    private static final int TARGET_COVER = 2;
+
     private EGLSurface encoderEglSurface;
     private EGLSurface previewEglSurface;   // 主界面预览
     private EGLSurface floatEglSurface;     // 悬浮窗预览
+    private EGLSurface coverEglSurface;     // Z Flip3 外屏预览
     private EGLSurface pbufferSurface;
     private int program;
     private int textureId;
@@ -98,35 +103,58 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
 
     /** 动态更新本地预览渲染目标（主界面）；传 null 表示停止预览（锁屏/后台）。 */
     public void setPreviewSurface(Surface s) {
-        setPreviewSurface(s, false);
+        setTargetSurface(s, TARGET_PREVIEW);
     }
 
     /** 悬浮窗预览渲染目标；传 null 表示停止。 */
     public void setFloatSurface(Surface s) {
-        setPreviewSurface(s, true);
+        setTargetSurface(s, TARGET_FLOAT);
     }
 
-    private void setPreviewSurface(Surface s, boolean floating) {
+    /** Z Flip3 外屏预览渲染目标；传 null 表示停止。 */
+    public void setCoverSurface(Surface s) {
+        setTargetSurface(s, TARGET_COVER);
+    }
+
+    private void setTargetSurface(Surface s, int target) {
         if (handler == null) return;
         handler.post(() -> {
             try {
-                EGLSurface old = floating ? floatEglSurface : previewEglSurface;
+                EGLSurface old = getTargetEgl(target);
                 if (old != null && display != null) {
                     EGL14.eglDestroySurface(display, old);
                 }
-                if (floating) floatEglSurface = null; else previewEglSurface = null;
+                setTargetEgl(target, null);
                 if (s != null && s.isValid() && display != null && config != null) {
                     EGLSurface es = EGL14.eglCreateWindowSurface(display, config, s,
                             new int[]{EGL14.EGL_NONE}, 0);
                     if (es != EGL14.EGL_NO_SURFACE) {
-                        if (floating) floatEglSurface = es; else previewEglSurface = es;
-                        Log.i(TAG, (floating ? "float" : "preview") + " surface attached");
+                        setTargetEgl(target, es);
+                        Log.i(TAG, targetName(target) + " surface attached");
                     }
                 }
             } catch (Exception e) {
-                Log.e(TAG, "setPreviewSurface floating=" + floating, e);
+                Log.e(TAG, "setTargetSurface target=" + target, e);
             }
         });
+    }
+
+    private EGLSurface getTargetEgl(int target) {
+        if (target == TARGET_FLOAT) return floatEglSurface;
+        if (target == TARGET_COVER) return coverEglSurface;
+        return previewEglSurface;
+    }
+
+    private void setTargetEgl(int target, EGLSurface es) {
+        if (target == TARGET_FLOAT) floatEglSurface = es;
+        else if (target == TARGET_COVER) coverEglSurface = es;
+        else previewEglSurface = es;
+    }
+
+    private String targetName(int target) {
+        if (target == TARGET_FLOAT) return "float";
+        if (target == TARGET_COVER) return "cover";
+        return "preview";
     }
 
     public void release() {
@@ -144,6 +172,7 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
                     if (encoderEglSurface != null) EGL14.eglDestroySurface(display, encoderEglSurface);
                     if (previewEglSurface != null) EGL14.eglDestroySurface(display, previewEglSurface);
                     if (floatEglSurface != null) EGL14.eglDestroySurface(display, floatEglSurface);
+                    if (coverEglSurface != null) EGL14.eglDestroySurface(display, coverEglSurface);
                     if (pbufferSurface != null) EGL14.eglDestroySurface(display, pbufferSurface);
                     if (context != null) EGL14.eglDestroyContext(display, context);
                     if (display != null) EGL14.eglTerminate(display);
@@ -251,6 +280,13 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
                     if (display != null) EGL14.eglDestroySurface(display, floatEglSurface);
                     floatEglSurface = null;
                     Log.w(TAG, "float surface lost, continue encoding only");
+                }
+            }
+            if (coverEglSurface != null) {
+                if (!renderTo(coverEglSurface, false)) {
+                    if (display != null) EGL14.eglDestroySurface(display, coverEglSurface);
+                    coverEglSurface = null;
+                    Log.w(TAG, "cover surface lost, continue encoding only");
                 }
             }
             if (keep && encoderEglSurface != null) {
