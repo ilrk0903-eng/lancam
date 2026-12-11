@@ -64,6 +64,8 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
     private volatile boolean ready;
 
     private final FloatBuffer quad;
+    private final FloatBuffer quadRot90;   // 外屏竖持时顺时针旋转画面的顶点
+    private volatile int coverRotation = 0; // 外屏画面旋转角度：0/90/180/270
 
     public FrameGate(Surface encoderInputSurface, Surface previewSurface,
                      int width, int height, int divisor) {
@@ -79,6 +81,16 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
         quad = ByteBuffer.allocateDirect(v.length * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer();
         quad.put(v).position(0);
+        // 顶点顺时针旋转 90°：pos(x,y)->(y,-x)，纹理坐标不变 → 画面顺时针转 90°
+        float[] vr = {
+                -1f, 1f, 0f, 1f,
+                -1f, -1f, 1f, 1f,
+                1f, 1f, 0f, 0f,
+                1f, -1f, 1f, 0f,
+        };
+        quadRot90 = ByteBuffer.allocateDirect(vr.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer();
+        quadRot90.put(vr).position(0);
         thread = new HandlerThread("frame-gate");
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -114,6 +126,11 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
     /** Z Flip3 外屏预览渲染目标；传 null 表示停止。 */
     public void setCoverSurface(Surface s) {
         setTargetSurface(s, TARGET_COVER);
+    }
+
+    /** 外屏画面旋转角度（0/90/180/270），随设备重力方向变化。 */
+    public void setCoverRotation(int degrees) {
+        coverRotation = ((degrees % 360) + 360) % 360;
     }
 
     private void setTargetSurface(Surface s, int target) {
@@ -283,7 +300,8 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
                 }
             }
             if (coverEglSurface != null) {
-                if (!renderTo(coverEglSurface, false)) {
+                // 外屏按 Surface 实际尺寸 FIT 渲染：完整显示画面，不裁剪、不变形
+                if (!renderTo(coverEglSurface, false, true)) {
                     if (display != null) EGL14.eglDestroySurface(display, coverEglSurface);
                     coverEglSurface = null;
                     Log.w(TAG, "cover surface lost, continue encoding only");
@@ -299,19 +317,46 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     private boolean renderTo(EGLSurface target, boolean setTimestamp) {
+        return renderTo(target, setTimestamp, false);
+    }
+
+    /**
+     * @param fit true=按目标 Surface 实际尺寸等比缩放完整显示（letterbox），用于外屏；
+     *            false=按相机分辨率铺满（保持原有行为）。
+     */
+    private boolean renderTo(EGLSurface target, boolean setTimestamp, boolean fit) {
         if (target == null || target == EGL14.EGL_NO_SURFACE) return false;
         if (display == null || context == null) return false;
         if (!EGL14.eglMakeCurrent(display, target, target, context)) {
             return false;
         }
-        GLES20.glViewport(0, 0, width, height);
+        int sw = width, sh = height;
+        int ox = 0, oy = 0, vw = width, vh = height;
+        boolean rot90 = false;
+        if (fit) {
+            int[] dims = new int[2];
+            EGL14.eglQuerySurface(display, target, EGL14.EGL_WIDTH, dims, 0);
+            EGL14.eglQuerySurface(display, target, EGL14.EGL_HEIGHT, dims, 1);
+            sw = dims[0] > 0 ? dims[0] : width;
+            sh = dims[1] > 0 ? dims[1] : height;
+            rot90 = (coverRotation == 90 || coverRotation == 270);
+            // 画面旋转 90° 后宽高互换，按互换后的比例做 FIT，铺满竖向 Surface
+            int srcW = rot90 ? height : width;
+            int srcH = rot90 ? width : height;
+            float scale = Math.min((float) sw / srcW, (float) sh / srcH);
+            vw = Math.max(1, Math.round(srcW * scale));
+            vh = Math.max(1, Math.round(srcH * scale));
+            ox = (sw - vw) / 2;
+            oy = (sh - vh) / 2;
+        }
+        GLES20.glViewport(ox, oy, vw, vh);
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glUseProgram(program);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "sTexture"), 0);
-        drawQuad();
+        drawQuad(rot90 ? quadRot90 : quad);
         if (setTimestamp) {
             // 相对时间戳：从 0 开始按 60fps 间隔递增，避免绝对值过大导致编码器拒绝
             EGLExt.eglPresentationTimeANDROID(display, target, encoderTsNs);
@@ -326,12 +371,16 @@ public class FrameGate implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     private void drawQuad() {
-        quad.position(0);
+        drawQuad(quad);
+    }
+
+    private void drawQuad(FloatBuffer q) {
+        q.position(0);
         GLES20.glEnableVertexAttribArray(0);
-        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 16, quad);
-        quad.position(2);
+        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 16, q);
+        q.position(2);
         GLES20.glEnableVertexAttribArray(1);
-        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 16, quad);
+        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 16, q);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         GLES20.glDisableVertexAttribArray(0);
         GLES20.glDisableVertexAttribArray(1);

@@ -88,6 +88,7 @@ public class MainActivity extends Activity {
     private CoverPresentation cover;             // Z Flip3 外屏界面
     private DisplayManager displayManager;
     private Display coverDisplay;
+    private volatile int coverRotation = 0;     // 外屏当前画面旋转角度
     private final Button[] modeBtns = new Button[MODE_LABEL.length];
 
     private CameraManager manager;
@@ -121,6 +122,7 @@ public class MainActivity extends Activity {
                         if (gate != null) gate.setCoverSurface(null);
                     } else if (d != null && d.getState() == Display.STATE_ON) {
                         if (cover != null && cover.getSurface() != null && gate != null) {
+                            gate.setCoverRotation(coverRotation);
                             gate.setCoverSurface(cover.getSurface());
                         }
                         syncCoverState();
@@ -515,6 +517,10 @@ public class MainActivity extends Activity {
                 }
                 @Override public void onSurfaceDestroyed() {
                     if (gate != null) gate.setCoverSurface(null);
+                }
+                @Override public void onCoverRotation(int degrees) {
+                    coverRotation = degrees;
+                    if (gate != null) gate.setCoverRotation(degrees);
                 }
                 @Override public void onToggleStream() { toggleStreaming(); }
                 @Override public void onToggleFlash() { toggleFlashlight(); }
@@ -959,8 +965,9 @@ public class MainActivity extends Activity {
             if (floatWindow != null && floatWindow.isShowing() && floatWindow.getSurface() != null) {
                 gate.setFloatSurface(floatWindow.getSurface());
             }
-            // 外屏若已展示，把它的 Surface 挂到新 gate
+            // 外屏若已展示，把它的 Surface 挂到新 gate（含当前旋转角度）
             if (cover != null && cover.getSurface() != null) {
+                gate.setCoverRotation(coverRotation);
                 gate.setCoverSurface(cover.getSurface());
             }
 

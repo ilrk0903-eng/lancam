@@ -5,7 +5,13 @@ import android.content.Context;
 import android.graphics.Point;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -19,15 +25,18 @@ import android.widget.TextView;
 
 /**
  * 三星 Z Flip3 外屏（封面屏）专用界面。
- * 外屏带 FLAG_PRESENTATION，需用 Presentation 把内容投到该 Display。
- * 竖屏约 260x512（density=160，1dp≈1px），界面紧凑：状态条 + 16:9 实时预览 + 信息 + 5 个控制按钮。
+ * - 实时画面占满整块外屏（FrameGate 以 FIT 方式渲染，完整不裁剪）。
+ * - 控制栏叠加在画面上：轻触显示，5 秒无操作自动隐藏。
+ * - 方向传感器：随重力旋转界面（0/90/180/270），横竖持握都正立。
  */
-public class CoverPresentation extends Presentation {
+public class CoverPresentation extends Presentation implements SensorEventListener {
     private static final String TAG = "CoverPresentation";
+    private static final long AUTO_HIDE_MS = 5000L;
 
     public interface Callback {
         void onSurfaceReady(Surface surface);
         void onSurfaceDestroyed();
+        void onCoverRotation(int degrees);
         void onToggleStream();
         void onToggleFlash();
         void onToggleRecord();
@@ -36,14 +45,23 @@ public class CoverPresentation extends Presentation {
     }
 
     private final Callback cb;
-    private TextureView preview;
-    private TextView status;
-    private Button streamBtn;
-    private Button recordBtn;
-    private Button pauseBtn;
-    private Button flashBtn;
-    private Button screenBtn;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private FrameLayout root;
+    private FrameLayout stage;          // 随重力旋转的内容容器
+    private TextureView preview;        // 占满 stage 的实时画面
+    private LinearLayout overlay;       // 叠加控制栏（顶部状态 + 底部按钮）
+    private LinearLayout header;
     private View headerDot;
+    private TextView status;
+    private Button streamBtn, recordBtn, pauseBtn, flashBtn, screenBtn;
+
+    private SensorManager sensorManager;
+    private int baseW, baseH;           // 外屏物理基准尺寸（长,宽）
+    private int rotation = -1;
+    private int lastOrientation = -1;
+
+    private final Runnable hideControls = () -> setControlsVisible(false);
 
     public CoverPresentation(Context outer, Display display, Callback cb) {
         super(outer, display);
@@ -56,44 +74,30 @@ public class CoverPresentation extends Presentation {
         Point size = new Point();
         getDisplay().getRealSize(size);
         int sw = size.x, sh = size.y;
-        Log.i(TAG, "cover display " + sw + "x" + sh);
-        // 外屏可能是 512x260（横）或 260x512（竖）；按短边算预览高度，保证不变形
-        int shortEdge = Math.min(sw, sh);
-        int previewH = Math.round(shortEdge * 9f / 16f);
+        baseW = Math.max(sw, sh);   // 512
+        baseH = Math.min(sw, sh);   // 260
+        Log.i(TAG, "cover display " + sw + "x" + sh + " base " + baseW + "x" + baseH);
 
-        LinearLayout root = new LinearLayout(getContext());
-        root.setOrientation(LinearLayout.VERTICAL);
+        // 根容器铺满外屏，轻触空白处显示控制栏（按钮自身的点击会单独处理）
+        root = new FrameLayout(getContext());
         root.setBackgroundColor(0xFF05080D);
+        root.setClickable(true);
+        root.setOnClickListener(v -> showControls());
 
-        // 顶部状态条
-        LinearLayout header = new LinearLayout(getContext());
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(8), dp(4), dp(8), dp(2));
-        TextView brand = new TextView(getContext());
-        brand.setText("LanCam");
-        brand.setTextColor(0xFFDCE8F6);
-        brand.setTextSize(11);
-        headerDot = new View(getContext());
-        headerDot.setBackground(rounded(0xFF5B6675, 0, 999));
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
-        dotLp.setMargins(dp(8), 0, 0, 0);
-        header.addView(brand, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(headerDot, dotLp);
-        root.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        // stage 承载画面 + 叠加层，按重力旋转，居中适配外屏
+        stage = new FrameLayout(getContext());
 
-        // 16:9 实时预览
-        FrameLayout previewFrame = new FrameLayout(getContext());
-        previewFrame.setBackground(rounded(0xFF0C1420, 0x24FFFFFF, dp(10)));
+        // 实时画面占满 stage
         preview = new TextureView(getContext());
         preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 Log.i(TAG, "cover surface available " + w + "x" + h);
                 if (cb != null) cb.onSurfaceReady(new Surface(st));
             }
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) { }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                Log.i(TAG, "cover surface resized " + w + "x" + h);
+                if (cb != null) cb.onSurfaceReady(new Surface(st));
+            }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
                 Log.i(TAG, "cover surface destroyed");
                 if (cb != null) cb.onSurfaceDestroyed();
@@ -101,49 +105,149 @@ public class CoverPresentation extends Presentation {
             }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
         });
-        previewFrame.addView(preview, new FrameLayout.LayoutParams(
+        stage.addView(preview, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, previewH);
-        pfLp.setMargins(dp(6), 0, dp(6), 0);
-        root.addView(previewFrame, pfLp);
 
-        // 状态信息
+        // 叠加层：顶部状态 + 底部按钮
+        overlay = new LinearLayout(getContext());
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setClickable(true);
+        overlay.setOnClickListener(v -> showControls());
+
+        header = new LinearLayout(getContext());
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(10), dp(6), dp(10), dp(2));
+        TextView brand = new TextView(getContext());
+        brand.setText("LanCam");
+        brand.setTextColor(0xFFDCE8F6);
+        brand.setTextSize(12);
+        brand.setShadowLayer(dp(3), 0, 0, 0xFF000000);
+        headerDot = new View(getContext());
+        headerDot.setBackground(rounded(0xFF5B6675, 0, 999));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dotLp.setMargins(dp(8), 0, 0, 0);
+        header.addView(brand, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(headerDot, dotLp);
+
         status = new TextView(getContext());
         status.setText("正在启动…");
-        status.setTextColor(0xFFA8B8CC);
+        status.setTextColor(0xFFE4ECF6);
         status.setTextSize(10);
         status.setGravity(Gravity.CENTER);
         status.setMaxLines(2);
+        status.setShadowLayer(dp(3), 0, 0, 0xFF000000);
         status.setPadding(dp(8), dp(2), dp(8), dp(2));
-        root.addView(status, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // 底部控制按钮：推流 / 录像 / 暂停 / 闪光 / 锁屏·点亮 一行均分
         LinearLayout bar = new LinearLayout(getContext());
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(6), dp(2), dp(6), dp(4));
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        bar.setPadding(dp(8), dp(4), dp(8), dp(8));
+        bar.setBackground(rounded(0x9903060C, 0x28FFFFFF, dp(12)));
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
         btnLp.setMargins(dp(2), 0, dp(2), 0);
 
-        streamBtn = mkBtn("\u25B6 推流", btnLp, () -> { if (cb != null) cb.onToggleStream(); });
-        recordBtn = mkBtn("\u25CF 录像", btnLp, () -> { if (cb != null) cb.onToggleRecord(); });
-        pauseBtn  = mkBtn("\u23F8 暂停", btnLp, () -> { if (cb != null) cb.onTogglePause(); });
-        flashBtn  = mkBtn("\uD83D\uDD26 闪光", btnLp, () -> { if (cb != null) cb.onToggleFlash(); });
-        screenBtn = mkBtn("\uD83D\uDD12 锁屏", btnLp, () -> { if (cb != null) cb.onToggleScreen(); });
-        bar.addView(streamBtn);
-        bar.addView(recordBtn);
-        bar.addView(pauseBtn);
-        bar.addView(flashBtn);
-        bar.addView(screenBtn);
-        root.addView(bar, new LinearLayout.LayoutParams(
+        streamBtn  = mkBtn("\u25B6 推流", () -> { if (cb != null) cb.onToggleStream(); });
+        recordBtn  = mkBtn("\u25CF 录像", () -> { if (cb != null) cb.onToggleRecord(); });
+        pauseBtn   = mkBtn("\u23F8 暂停", () -> { if (cb != null) cb.onTogglePause(); });
+        flashBtn   = mkBtn("\uD83D\uDD26 闪光", () -> { if (cb != null) cb.onToggleFlash(); });
+        screenBtn  = mkBtn("\uD83D\uDD12 锁屏", () -> { if (cb != null) cb.onToggleScreen(); });
+        bar.addView(streamBtn, btnLp);
+        bar.addView(recordBtn, btnLp);
+        bar.addView(pauseBtn, btnLp);
+        bar.addView(flashBtn, btnLp);
+        bar.addView(screenBtn, btnLp);
+
+        overlay.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        overlay.addView(spacer(), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        overlay.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        overlay.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        stage.addView(overlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(stage, new FrameLayout.LayoutParams(
+                baseW, baseH, Gravity.CENTER));
+
         setContentView(root);
+        applyRotation(0);           // 默认横屏布局，传感器就绪后自动纠正
+        showControls();             // 首次显示控制栏，5 秒后隐藏
     }
 
-    private Button mkBtn(String text, LinearLayout.LayoutParams lp, Runnable onClick) {
+    @Override
+    public void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        try {
+            sensorManager = (SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE);
+            Sensor accel = sensorManager != null
+                    ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
+            if (sensorManager != null && accel != null) {
+                sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "register sensor", e);
+        }
+    }
+
+    @Override
+    public void onDetachedFromWindow() {
+        if (sensorManager != null) {
+            try { sensorManager.unregisterListener(this); } catch (Exception ignored) { }
+        }
+        ui.removeCallbacks(hideControls);
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    public void onSensorChanged(SensorEvent event) {
+        if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
+        float ax = event.values[0], ay = event.values[1];
+        float angle = (float) Math.toDegrees(Math.atan2(ay, ax)); // -180..180
+        int ori = ((Math.round(angle / 90f) * 90) + 360) % 360;   // 0/90/180/270
+        if (ori == lastOrientation) return;
+        lastOrientation = ori;
+        int rot = (90 - ori + 360) % 360;
+        // 调试覆盖：adb shell setprop debug.lancam.rot 90
+        String dbg = System.getProperty("debug.lancam.rot");
+        if (dbg != null && !dbg.isEmpty()) {
+            try { rot = ((Integer.parseInt(dbg) % 360) + 360) % 360; } catch (Exception ignored) { }
+        }
+        applyRotation(rot);
+    }
+
+    @Override
+    public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+
+    /** 旋转 stage 并交换其尺寸，使旋转后仍铺满外屏物理区域。 */
+    private void applyRotation(int rot) {
+        if (rot == rotation) return;
+        rotation = rot;
+        boolean portrait = (rot == 90 || rot == 270);
+        int cw = portrait ? baseH : baseW;   // 交换宽高
+        int ch = portrait ? baseW : baseH;
+        stage.setLayoutParams(new FrameLayout.LayoutParams(cw, ch, Gravity.CENTER));
+        stage.setRotation(rot);
+        if (cb != null) cb.onCoverRotation(rot);
+        Log.i(TAG, "cover rotation=" + rot + " stage " + cw + "x" + ch);
+    }
+
+    private void showControls() {
+        setControlsVisible(true);
+        ui.removeCallbacks(hideControls);
+        ui.postDelayed(hideControls, AUTO_HIDE_MS);
+    }
+
+    private void setControlsVisible(boolean visible) {
+        if (overlay == null) return;
+        overlay.setAlpha(visible ? 1f : 0f);
+        overlay.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    private Button mkBtn(String text, Runnable onClick) {
         Button b = new Button(getContext());
         b.setText(text);
         b.setTextSize(9.5f);
@@ -153,8 +257,10 @@ public class CoverPresentation extends Presentation {
         b.setPadding(0, 0, 0, 0);
         b.setTextColor(0xFFFFFFFF);
         b.setBackground(rounded(0xFF1B2533, 0x2EFFFFFF, dp(9)));
-        b.setOnClickListener(v -> onClick.run());
-        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> {
+            onClick.run();
+            showControls(); // 操作按钮时重置隐藏计时
+        });
         return b;
     }
 
@@ -195,6 +301,10 @@ public class CoverPresentation extends Presentation {
     public Surface getSurface() {
         return preview != null && preview.getSurfaceTexture() != null
                 ? new Surface(preview.getSurfaceTexture()) : null;
+    }
+
+    private View spacer() {
+        return new View(getContext());
     }
 
     private GradientDrawable rounded(int fill, int stroke, int radius) {
